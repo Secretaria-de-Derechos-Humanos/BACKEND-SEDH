@@ -13,7 +13,7 @@ import { AprobacionesModule } from './aprobaciones/aprobaciones.module';
 import { NotificacionesModule } from './notificaciones/notificaciones.module';
 import { ConstanciasModule } from './constancias/constancias.module';
 import { SaldoMensualModule } from './solicitudes/saldo-mensual/saldo-mensual.module';
-
+import { AuditoriaAsistenciaModule } from './auditoria-asistencia/auditoria-asistencia.module';
 @Module({
   imports: [
     CatalogosModule,
@@ -30,6 +30,7 @@ import { SaldoMensualModule } from './solicitudes/saldo-mensual/saldo-mensual.mo
     AprobacionesModule,
     NotificacionesModule,
     SaldoMensualModule,
+    AuditoriaAsistenciaModule,
   ],
 })
 export class RecursosHumanosModule {}
