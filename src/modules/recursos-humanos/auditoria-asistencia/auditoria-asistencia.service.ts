@@ -1,10 +1,14 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { DataSource } from 'typeorm';
 import * as ExcelJS from 'exceljs';
+import { existsSync } from 'node:fs';
+import { isAbsolute, relative, resolve } from 'node:path';
 
 type RegistroExcel = Record<string, string>;
 
 @Injectable()
 export class AuditoriaAsistenciaService {
+  constructor(private readonly dataSource: DataSource) {}
   async analizarArchivos(
     reporteBuffer: Buffer,
     asistenciaBuffer: Buffer,
@@ -40,6 +44,7 @@ export class AuditoriaAsistenciaService {
     }
 
     const registrosPersonales = this.leerRegistros(personales, 1);
+    const comprobantesEmergencia = await this.obtenerComprobantesEmergencia(registrosPersonales);
     const registrosOficiales = this.leerRegistros(oficiales, 1);
     const registrosTardias = this.leerRegistros(tardias, 1);
     const registrosAsistencia = this.leerRegistros(libroAsistencia, 2);
@@ -71,6 +76,7 @@ export class AuditoriaAsistenciaService {
       mensaje: 'Archivos procesados correctamente',
       solicitadoPor: email,
       rol,
+
       resumen: {
         permisosPersonales: registrosPersonales.length,
         permisosOficiales: registrosOficiales.length,
@@ -78,6 +84,7 @@ export class AuditoriaAsistenciaService {
         registrosAsistencia: registrosAsistencia.length,
         justificaciones: registrosJustificaciones.length,
       },
+
       estructura: {
         permisosPersonales: this.obtenerColumnas(registrosPersonales),
         permisosOficiales: this.obtenerColumnas(registrosOficiales),
@@ -85,8 +92,21 @@ export class AuditoriaAsistenciaService {
         asistencia: this.obtenerColumnas(registrosAsistencia),
         justificaciones: this.obtenerColumnas(registrosJustificaciones),
       },
+
       equivalencias,
       cruceJustificaciones,
+      auditoriaEmergencias: {
+        total: comprobantesEmergencia.length,
+        conComprobante: comprobantesEmergencia.filter(
+          (p) => p.estadoAuditoria === 'COMPROBANTE_VERIFICADO',
+        ).length,
+        pendientes: comprobantesEmergencia.filter((p) => p.estadoAuditoria === 'PENDIENTE').length,
+        vencidos: comprobantesEmergencia.filter((p) => p.estadoAuditoria === 'VENCIDO').length,
+        archivosNoEncontrados: comprobantesEmergencia.filter(
+          (p) => p.estadoAuditoria === 'ARCHIVO_NO_ENCONTRADO',
+        ).length,
+        resultados: comprobantesEmergencia,
+      },
       auditoriaAsistencia,
       auditoriaTardias,
     };
@@ -731,5 +751,101 @@ export class AuditoriaAsistenciaService {
     }
 
     return String(valor).trim();
+  }
+
+  private async obtenerComprobantesEmergencia(registrosPersonales: RegistroExcel[]) {
+    const normalizarCorreo = (valor: string): string => valor.trim().toLowerCase();
+
+    const normalizarFecha = (valor: string): string => {
+      if (!valor) return '';
+
+      const fecha = valor.trim();
+
+      const iso = fecha.match(/^(\d{4})-(\d{2})-(\d{2})/);
+
+      if (iso) {
+        return `${iso[1]}-${iso[2]}-${iso[3]}`;
+      }
+
+      const local = fecha.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+
+      if (local) {
+        return `${local[3]}-${local[2].padStart(2, '0')}-${local[1].padStart(2, '0')}`;
+      }
+
+      return '';
+    };
+
+    const combinaciones = new Map<string, { correo: string; fecha: string }>();
+
+    for (const registro of registrosPersonales) {
+      const correo = normalizarCorreo(registro['emailinstitucional'] ?? '');
+      const fecha = normalizarFecha(registro['fecha'] ?? '');
+
+      if (!correo || !fecha) continue;
+
+      const clave = `${correo}|${fecha}`;
+
+      combinaciones.set(clave, { correo, fecha });
+    }
+
+    if (combinaciones.size === 0) {
+      return [];
+    }
+
+    const permisos = await this.dataSource.query(
+      `
+      SELECT
+        pp.idpermisopersonal,
+        LOWER(TRIM(pp.emailinstitucional)) AS correo,
+        pp.fecsolicitud::date::text AS fecha,
+        COALESCE(pp.catemergencia, false) AS emergencia,
+        pp.estado_comprobante,
+        pp.referenciadocumento,
+        pp.fecha_limite_comprobante,
+        pp.fecha_entrega_comprobante
+      FROM rrhh.permisos_personales pp
+      INNER JOIN jsonb_to_recordset($1::jsonb)
+        AS reporte(correo text, fecha date)
+        ON LOWER(TRIM(pp.emailinstitucional)) = reporte.correo
+        AND pp.fecsolicitud::date = reporte.fecha
+      WHERE pp.catemergencia = true
+    `,
+      [JSON.stringify([...combinaciones.values()])],
+    );
+
+    const directorioPermitido = resolve(process.cwd(), 'uploads/permisos-personales');
+
+    return permisos.map((permiso) => {
+      const referencia = permiso.referenciadocumento?.trim() ?? '';
+
+      let archivoExiste = false;
+
+      if (referencia) {
+        const rutaArchivo = resolve(process.cwd(), referencia);
+        const rutaRelativa = relative(directorioPermitido, rutaArchivo);
+
+        const rutaSegura =
+          rutaRelativa !== '' && !rutaRelativa.startsWith('..') && !isAbsolute(rutaRelativa);
+
+        archivoExiste = rutaSegura && existsSync(rutaArchivo);
+      }
+
+      let estadoAuditoria = 'SIN_COMPROBANTE';
+
+      if (permiso.estado_comprobante === 'ENTREGADO') {
+        estadoAuditoria = archivoExiste ? 'COMPROBANTE_VERIFICADO' : 'ARCHIVO_NO_ENCONTRADO';
+      } else if (permiso.estado_comprobante === 'PENDIENTE') {
+        estadoAuditoria = 'PENDIENTE';
+      } else if (permiso.estado_comprobante === 'VENCIDO') {
+        estadoAuditoria = 'VENCIDO';
+      }
+
+      return {
+        ...permiso,
+        archivoExiste,
+        estadoAuditoria,
+      };
+    });
   }
 }
